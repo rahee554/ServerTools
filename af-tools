@@ -23,7 +23,8 @@ set -euo pipefail
 AF_VERSION="3.2"
 
 # Script directory and configuration
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve symlinks so a global link (/usr/local/bin/af-tools) finds the install directory
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
 # Colors and formatting (honours NO_COLOR and non-terminal output)
 RED='\033[0;31m'

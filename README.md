@@ -78,16 +78,17 @@ sudo apt install fail2ban ufw unattended-upgrades
 
 ## 📦 Installation
 
-### Quick Install
-```bash
-# Setup in current directory
-chmod +x af-tools
-chmod +x commands/*.sh
+Linux only. Requires `bash`, `sed`, `awk`, `dnsutils` and `openssl` for full results.
 
-# Or install system-wide
-sudo cp -r . /opt/af-analyzer
-sudo ln -sf /opt/af-analyzer/af-tools /usr/local/bin/af-analyzer
+```bash
+git clone git@github.com:rahee554/ServerTools.git artflow-server-tools
+cd artflow-server-tools
+sudo make install        # copies to /opt/artflow-server-tools and registers global commands
+af-tools --help          # `af-tools` and `af-analyzer` are now on PATH
 ```
+
+Remove the global commands with `sudo make uninstall`. Files stay in `/opt/artflow-server-tools`.
+Developers: `make check` (no root) runs syntax and tests. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## 🎮 Usage - Simple & Powerful
 

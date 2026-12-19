@@ -8,3 +8,6 @@ docs/AUDIT-2026-*.md
 .env
 *.key
 *.pem
+.idea/
+.vscode/
+*.swp
