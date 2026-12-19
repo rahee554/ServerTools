@@ -1,0 +1,10 @@
+# AF Studio configuration. Copy to /etc/af-studio.conf or ./af-studio.conf
+# Plain KEY=VALUE lines (parsed, never executed). Real environment variables win.
+#AF_DOMAIN=example.com
+#AF_SMTP_HOST=127.0.0.1
+#AF_TLS_HOST=127.0.0.1
+#AF_CHECK_IPS=203.0.113.10
+#AF_DKIM_SELECTORS=default mail s1
+#AF_DNSBL_ZONES=zen.spamhaus.org bl.spamcop.net
+#AF_MODULE_TIMEOUT=300
+#AF_REPORTS_DIR=/var/lib/af-studio/reports

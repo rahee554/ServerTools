@@ -1,0 +1,10 @@
+# Generated output and live-server data: never publish
+reports/
+*.result
+*.log
+*.tar.gz
+af-studio.conf
+docs/AUDIT-2026-*.md
+.env
+*.key
+*.pem

@@ -1,0 +1,1505 @@
+#!/usr/bin/env bash
+#
+# 🔐 COMPREHENSIVE SSH SECURITY MANAGER 🔐
+# ═══════════════════════════════════════════════════════════════════════════
+# A complete SSH hardening and management suite with safety mechanisms
+# to prevent lockouts and enhance server security
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Author: SSH Security Suite
+# Version: 2.0
+# Features:
+#   - Interactive SSH configuration management
+#   - Multi-layered lockout prevention
+#   - Comprehensive security hardening
+#   - Backup and rollback capabilities
+#   - Real-time connection testing
+#   - Advanced firewall integration
+#   - Key-based authentication setup
+#   - Security audit and monitoring
+#
+set -uo pipefail
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CONFIGURATION & CONSTANTS
+# ═══════════════════════════════════════════════════════════════════════════
+
+SSHD_CONFIG="/etc/ssh/sshd_config"
+BACKUP_DIR="/etc/ssh/backups"
+TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
+BACKUP="${BACKUP_DIR}/sshd_config.backup.${TIMESTAMP}"
+TEMP_CONFIG="/tmp/sshd_config.temp.$$"
+LOCKOUT_PREVENTION_FILE="/tmp/ssh_manager_active.$$"
+SSH_TEST_TIMEOUT=10
+DEFAULT_SSH_PORT=22
+
+# Colors for beautiful output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+PURPLE='\033[0;35m'
+CYAN='\033[0;36m'
+WHITE='\033[1;37m'
+BOLD='\033[1m'
+DIM='\033[2m'
+RESET='\033[0m'
+
+# Unicode symbols
+CHECK="✅"
+CROSS="❌"
+WARN="⚠️"
+INFO="ℹ️"
+LOCK="🔐"
+KEY="🔑"
+SHIELD="🛡️"
+GEAR="⚙️"
+ROCKET="🚀"
+
+print_usage() {
+    cat <<EOF
+${BOLD}${CYAN}🔐 SSH Security Manager v2.0${RESET}
+
+${BOLD}Usage:${RESET}
+  $0 [options]
+
+${BOLD}Options:${RESET}
+  -h, --help     Show this help message
+  -v, --version  Show version information
+  --audit        Run security audit only
+  --backup       Create backup only
+
+${BOLD}Features:${RESET}
+  ${SHIELD} Comprehensive SSH hardening
+  ${KEY} Key-based authentication setup
+  ${GEAR} Port management with safety checks
+  ${LOCK} Advanced security configurations
+  ${ROCKET} Interactive menu system
+  
+${BOLD}Safety Features:${RESET}
+  ${CHECK} Multi-layer lockout prevention
+  ${CHECK} Real-time connection testing
+  ${CHECK} Automatic rollback on failure
+  ${CHECK} Session preservation mechanisms
+EOF
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# UTILITY FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════
+
+error() { 
+    echo -e "${RED}${CROSS} ERROR: $*${RESET}" >&2
+    cleanup
+    exit 1
+}
+
+success() { echo -e "${GREEN}${CHECK} $*${RESET}" >&2; }
+info() { echo -e "${BLUE}${INFO} $*${RESET}" >&2; }
+warn() { echo -e "${YELLOW}${WARN} $*${RESET}" >&2; }
+debug() { echo -e "${DIM}${GEAR} DEBUG: $*${RESET}" >&2; }
+
+# Progress bar function
+progress_bar() {
+    local duration=$1
+    local message=$2
+    local bar_length=50
+    
+    echo -ne "${CYAN}${message}${RESET} ["
+    for ((i=0; i<=bar_length; i++)); do
+        sleep $((duration / bar_length))
+        echo -ne "█"
+    done
+    echo -e "] ${GREEN}Done!${RESET}"
+}
+
+# Animated spinner
+spinner() {
+    local pid=$1
+    local message=$2
+    local spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+    local i=0
+    
+    while kill -0 $pid 2>/dev/null; do
+        printf "\r${CYAN}%s${RESET} ${spin:$i:1} ${message}" "${INFO}"
+        i=$(( (i+1) % ${#spin} ))
+        sleep 0.1
+    done
+    printf "\r${GREEN}%s${RESET} %s ${GREEN}Complete!${RESET}\n" "${CHECK}" "${message}"
+}
+
+# Cleanup function
+cleanup() {
+    [[ -f "$LOCKOUT_PREVENTION_FILE" ]] && rm -f "$LOCKOUT_PREVENTION_FILE"
+    [[ -f "$TEMP_CONFIG" ]] && rm -f "$TEMP_CONFIG"
+}
+
+# Trap cleanup on exit
+trap cleanup EXIT INT TERM
+
+# ═══════════════════════════════════════════════════════════════════════════
+# INPUT & INTERACTION FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════
+
+prompt() {
+    local prompt_text="$1"
+    local default="${2:-}" 
+    local ans
+    
+    if [ -n "$default" ]; then
+        echo -ne "${CYAN}${prompt_text}${RESET} ${DIM}[${default}]${RESET}: "
+        read -r ans
+        ans="${ans:-$default}"
+    else
+        echo -ne "${CYAN}${prompt_text}${RESET}: "
+        read -r ans
+    fi
+    printf '%s' "$ans"
+}
+
+prompt_password() {
+    local prompt_text="$1"
+    local ans
+    echo -ne "${CYAN}${prompt_text}${RESET}: "
+    read -rs ans
+    echo
+    printf '%s' "$ans"
+}
+
+prompt_yes_no() {
+    local prompt_text="$1"; local default="${2:-y}"
+    local def_char
+    if [ "$default" = "y" ] || [ "$default" = "Y" ]; then
+        def_char="Y/n"
+    else
+        def_char="y/N"
+    fi
+    while true; do
+        read -r -p "$prompt_text ($def_char): " yn
+        yn="${yn:-$default}"
+        case "$yn" in
+            [Yy]* ) return 0 ;;
+            [Nn]* ) return 1 ;;
+            * ) echo "Please answer y or n." ;;
+        esac
+    done
+}
+
+choose_one() {
+    local prompt_text="$1"; shift
+    local options=("$@")
+    local i=1
+    
+    echo -e "\n${BOLD}${prompt_text}${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..60})${RESET}"
+    
+    for opt in "${options[@]}"; do
+        printf "${CYAN}  %2d)${RESET} %s\n" "$i" "$opt"
+        i=$((i+1))
+    done
+    
+    echo -e "${DIM}$(printf '═%.0s' {1..60})${RESET}"
+    local choice
+    while true; do
+        echo -ne "${YELLOW}Choose an option${RESET} ${DIM}[1-${#options[@]}]${RESET}: "
+        read -r choice
+        if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#options[@]}" ]; then
+            echo "${options[$((choice-1))]}"
+            return 0
+        fi
+        warn "Invalid choice. Please enter a number between 1 and ${#options[@]}."
+    done
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# MAIN MENU SYSTEM
+# ═══════════════════════════════════════════════════════════════════════════
+
+show_banner() {
+    clear
+    echo -e "${BOLD}${CYAN}"
+    cat << 'EOF'
+╔═══════════════════════════════════════════════════════════════╗
+║                  🔐 SSH Security Manager v2.0                 ║
+║                    Comprehensive SSH Hardening               ║
+╚═══════════════════════════════════════════════════════════════╝
+EOF
+    echo -e "${RESET}"
+    echo -e "${DIM}  Advanced SSH configuration management with lockout prevention${RESET}"
+    echo
+}
+
+show_status() {
+    echo -e "${BOLD}${PURPLE}📊 Current SSH Status:${RESET}"
+    echo -e "${DIM}$(printf '─%.0s' {1..50})${RESET}"
+    
+    # SSH Service Status
+    if systemctl is-active --quiet ssh 2>/dev/null || systemctl is-active --quiet sshd 2>/dev/null; then
+        echo -e "${GREEN}${CHECK} SSH Service:${RESET} Running"
+    else
+        echo -e "${RED}${CROSS} SSH Service:${RESET} Not Running"
+    fi
+    
+    # Current SSH Ports
+    local current_ports
+    current_ports=$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' "$SSHD_CONFIG" 2>/dev/null || echo "$DEFAULT_SSH_PORT")
+    echo -e "${BLUE}${GEAR} SSH Ports:${RESET} ${current_ports:-$DEFAULT_SSH_PORT}"
+    
+    # Root Login Status
+    local root_login
+    root_login=$(awk '/^[[:space:]]*PermitRootLogin/ {print $2; exit}' "$SSHD_CONFIG" 2>/dev/null || echo "yes")
+    if [[ "$root_login" =~ ^(yes|without-password|prohibit-password)$ ]]; then
+        echo -e "${YELLOW}${WARN} Root Login:${RESET} ${root_login}"
+    else
+        echo -e "${GREEN}${CHECK} Root Login:${RESET} ${root_login}"
+    fi
+    
+    # Password Authentication
+    local pwd_auth
+    pwd_auth=$(awk '/^[[:space:]]*PasswordAuthentication/ {print $2; exit}' "$SSHD_CONFIG" 2>/dev/null || echo "yes")
+    if [[ "$pwd_auth" == "yes" ]]; then
+        echo -e "${YELLOW}${WARN} Password Auth:${RESET} Enabled"
+    else
+        echo -e "${GREEN}${CHECK} Password Auth:${RESET} Disabled"
+    fi
+    
+    # Key Authentication
+    local key_auth
+    key_auth=$(awk '/^[[:space:]]*PubkeyAuthentication/ {print $2; exit}' "$SSHD_CONFIG" 2>/dev/null || echo "yes")
+    echo -e "${GREEN}${KEY} Key Auth:${RESET} ${key_auth:-yes}"
+    
+    # Current connections
+    local connections
+    connections=$(who | grep "pts" 2>/dev/null | wc -l || echo "0")
+    echo -e "${CYAN}${INFO} Active Sessions:${RESET} $connections"
+    
+    echo -e "${DIM}$(printf '─%.0s' {1..50})${RESET}"
+    echo
+}
+
+main_menu() {
+    while true; do
+        show_banner
+        show_status
+        
+        local choice
+        choice=$(choose_one "🛠️ Select SSH Management Action:" \
+            "🔢 Change SSH Port (with safety checks)" \
+            "🔑 Setup SSH Key Authentication" \
+            "🛡️ Harden SSH Configuration" \
+            "🔐 Disable Root Login" \
+            "🚫 Disable Password Authentication" \
+            "⚙️ Advanced SSH Configuration" \
+            "📊 Security Audit & Analysis" \
+            "💾 Backup & Restore" \
+            "🔍 Monitor SSH Connections" \
+            "🆘 Emergency Access Recovery" \
+            "❌ Exit")
+            
+        case "$choice" in
+            *"Change SSH Port"*) change_ssh_port_menu ;;
+            *"Setup SSH Key Authentication"*) setup_ssh_keys_menu ;;
+            *"Harden SSH Configuration"*) harden_ssh_menu ;;
+            *"Disable Root Login"*) disable_root_login ;;
+            *"Disable Password Authentication"*) disable_password_auth ;;
+            *"Advanced SSH Configuration"*) advanced_config_menu ;;
+            *"Security Audit"*) security_audit_menu ;;
+            *"Backup & Restore"*) backup_restore_menu ;;
+            *"Monitor SSH Connections"*) monitor_connections ;;
+            *"Emergency Access Recovery"*) emergency_recovery_menu ;;
+            *"Exit"*) exit_gracefully ;;
+        esac
+    done
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SAFETY & BACKUP FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════
+
+create_backup() {
+    local backup_reason="${1:-manual}"
+    
+    info "Creating backup of SSH configuration..."
+    
+    # Create backup directory if it doesn't exist
+    mkdir -p "$BACKUP_DIR"
+    
+    # Create comprehensive backup
+    cp -a "$SSHD_CONFIG" "$BACKUP"
+    
+    # Also backup related files
+    [[ -d "/etc/ssh/sshd_config.d" ]] && cp -a "/etc/ssh/sshd_config.d" "${BACKUP_DIR}/sshd_config.d.backup.${TIMESTAMP}" 2>/dev/null || true
+    
+    # Create backup manifest
+    cat > "${BACKUP_DIR}/backup_manifest_${TIMESTAMP}.txt" << EOF
+Backup created: $(date)
+Reason: $backup_reason
+Original config: $SSHD_CONFIG
+Backup location: $BACKUP
+SSH service status: $(systemctl is-active ssh 2>/dev/null || systemctl is-active sshd 2>/dev/null || echo "unknown")
+Current SSH port(s): $(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' "$SSHD_CONFIG" 2>/dev/null || echo "$DEFAULT_SSH_PORT")
+EOF
+    
+    success "Backup created: $BACKUP"
+    echo -e "${DIM}Manifest: ${BACKUP_DIR}/backup_manifest_${TIMESTAMP}.txt${RESET}"
+}
+
+test_ssh_connection() {
+    local test_port="${1:-$DEFAULT_SSH_PORT}"
+    local test_user="${2:-$(whoami)}"
+    
+    info "Testing SSH connection on port $test_port..."
+    
+    # Create a test connection without actually connecting
+    if timeout $SSH_TEST_TIMEOUT ssh -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no \
+        -p "$test_port" "$test_user@localhost" "echo 'SSH_TEST_SUCCESS'" 2>/dev/null | grep -q "SSH_TEST_SUCCESS"; then
+        success "SSH connection test successful on port $test_port"
+        return 0
+    else
+        warn "SSH connection test failed on port $test_port"
+        return 1
+    fi
+}
+
+validate_ssh_config() {
+    info "Validating SSH configuration syntax..."
+    
+    if sshd -t -f "$SSHD_CONFIG" 2>/dev/null; then
+        success "SSH configuration is valid"
+        return 0
+    else
+        error "SSH configuration has syntax errors"
+        return 1
+    fi
+}
+
+safe_reload_ssh() {
+    local new_port="${1:-}"
+    
+    info "Safely reloading SSH service..."
+    
+    # Validate configuration first
+    validate_ssh_config || return 1
+    
+    # Create lockout prevention marker
+    touch "$LOCKOUT_PREVENTION_FILE"
+    
+    # Start background process to monitor and rollback if needed
+    (
+        sleep 30
+        if [[ -f "$LOCKOUT_PREVENTION_FILE" ]]; then
+            warn "SSH reload timeout reached - initiating emergency rollback"
+            if [[ -f "$BACKUP" ]]; then
+                cp "$BACKUP" "$SSHD_CONFIG"
+                systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+            fi
+            rm -f "$LOCKOUT_PREVENTION_FILE"
+        fi
+    ) &
+    local rollback_pid=$!
+    
+    # Attempt to reload SSH
+    if systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; then
+        success "SSH service reloaded successfully"
+        
+        # Test connection if port specified
+        if [[ -n "$new_port" ]]; then
+            sleep 2  # Give service time to bind to new port
+            if test_ssh_connection "$new_port"; then
+                success "SSH is responding on new port $new_port"
+                rm -f "$LOCKOUT_PREVENTION_FILE"
+                kill $rollback_pid 2>/dev/null || true
+                return 0
+            else
+                warn "SSH not responding on port $new_port - rolling back"
+                cp "$BACKUP" "$SSHD_CONFIG"
+                systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+                rm -f "$LOCKOUT_PREVENTION_FILE"
+                kill $rollback_pid 2>/dev/null || true
+                return 1
+            fi
+        else
+            rm -f "$LOCKOUT_PREVENTION_FILE"
+            kill $rollback_pid 2>/dev/null || true
+            return 0
+        fi
+    else
+        error "Failed to reload SSH service"
+        return 1
+    fi
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SSH PORT MANAGEMENT
+# ═══════════════════════════════════════════════════════════════════════════
+
+change_ssh_port_menu() {
+    show_banner
+    echo -e "${BOLD}${BLUE}🔢 SSH Port Management${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    
+    # Show current ports
+    local current_ports
+    current_ports=$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' "$SSHD_CONFIG" 2>/dev/null)
+    if [[ -n "$current_ports" ]]; then
+        echo -e "${INFO} Current SSH port(s): ${YELLOW}$current_ports${RESET}"
+    else
+        echo -e "${INFO} Current SSH port: ${YELLOW}$DEFAULT_SSH_PORT${RESET} (default)"
+    fi
+    
+    echo
+    local new_port
+    while true; do
+        new_port=$(prompt "Enter new SSH port (1024-65535)" "2222")
+        
+        # Validate port number
+        if ! [[ "$new_port" =~ ^[0-9]+$ ]]; then
+            warn "Port must be a number"
+            continue
+        fi
+        
+        if [ "$new_port" -lt 1024 ] || [ "$new_port" -gt 65535 ]; then
+            warn "Port must be between 1024 and 65535 (avoiding system ports)"
+            continue
+        fi
+        
+        # Check if port is already in use
+        if ss -tulpn | grep -q ":$new_port "; then
+            warn "Port $new_port is already in use by another service"
+            if ! prompt_yes_no "Continue anyway? This may cause conflicts" "n"; then
+                continue
+            fi
+        fi
+        
+        break
+    done
+    
+    # Show what will be changed
+    echo
+    echo -e "${BOLD}${YELLOW}📋 Change Summary:${RESET}"
+    echo -e "${DIM}$(printf '─%.0s' {1..30})${RESET}"
+    echo -e "${CYAN}New SSH Port:${RESET} $new_port"
+    echo -e "${CYAN}Backup will be created:${RESET} Yes"
+    echo -e "${CYAN}Firewall will be updated:${RESET} Yes"
+    echo -e "${CYAN}Service will be tested:${RESET} Yes"
+    echo -e "${DIM}$(printf '─%.0s' {1..30})${RESET}"
+    
+    if ! prompt_yes_no "Proceed with SSH port change?" "y"; then
+        info "Operation cancelled"
+        return
+    fi
+    
+    # Execute port change
+    change_ssh_port "$new_port"
+}
+
+change_ssh_port() {
+    local new_port="$1"
+    
+    info "Starting SSH port change to $new_port..."
+    
+    # Create backup
+    create_backup "port_change_to_$new_port"
+    
+    # Check if port already exists
+    if awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' "$SSHD_CONFIG" | grep -q "^$new_port\$"; then
+        success "Port $new_port already configured"
+    else
+        info "Adding port $new_port to SSH configuration..."
+        echo -e "\n# Added by SSH Security Manager on $(date)" >> "$SSHD_CONFIG"
+        echo "Port $new_port" >> "$SSHD_CONFIG"
+        success "Port $new_port added to configuration"
+    fi
+    
+    # Update firewall
+    update_firewall_for_port "$new_port"
+    
+    # Update SELinux if needed
+    update_selinux_for_port "$new_port"
+    
+    # Safe reload and test
+    if safe_reload_ssh "$new_port"; then
+        success "SSH port successfully changed to $new_port"
+        
+        # Ask about removing old ports
+        if prompt_yes_no "Remove old SSH port entries to complete the change?" "n"; then
+            remove_old_ssh_ports "$new_port"
+        else
+            warn "Old ports kept for safety. Remove them manually once you've tested the new port."
+        fi
+        
+        show_connection_info "$new_port"
+    else
+        error "Failed to change SSH port. Configuration has been rolled back."
+    fi
+}
+
+remove_old_ssh_ports() {
+    local keep_port="$1"
+    
+    info "Removing old SSH port entries..."
+    
+    # Create temp file with only the new port
+    awk -v keep="$keep_port" '
+        /^[[:space:]]*Port[[:space:]]+[0-9]+/ {
+            if ($2 == keep) { 
+                print 
+            }
+            next
+        }
+        { print }
+    ' "$SSHD_CONFIG" > "$TEMP_CONFIG"
+    
+    if [[ -s "$TEMP_CONFIG" ]]; then
+        mv "$TEMP_CONFIG" "$SSHD_CONFIG"
+        safe_reload_ssh
+        success "Old SSH port entries removed"
+    else
+        error "Failed to create new configuration"
+    fi
+}
+
+show_connection_info() {
+    local port="$1"
+    local hostname
+    hostname=$(hostname -f 2>/dev/null || hostname)
+    
+    echo
+    echo -e "${BOLD}${GREEN}🎉 SSH Port Change Complete!${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    echo -e "${BOLD}New SSH Connection Command:${RESET}"
+    echo -e "${CYAN}ssh -p $port username@$hostname${RESET}"
+    echo
+    echo -e "${YELLOW}${WARN} IMPORTANT SAFETY REMINDERS:${RESET}"
+    echo -e "1. Test the new connection from another terminal"
+    echo -e "2. Don't close this session until you've confirmed access"
+    echo -e "3. Keep the old port active until testing is complete"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    
+    read -p "Press Enter to continue..."
+}
+
+# require root
+if [ "$(id -u)" -ne 0 ]; then
+    error "This script must be run as root."
+fi
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FIREWALL MANAGEMENT
+# ═══════════════════════════════════════════════════════════════════════════
+
+update_firewall_for_port() {
+    local port="$1"
+    
+    info "Updating firewall for port $port..."
+    
+    # Detect and configure firewall
+    if command -v ufw >/dev/null 2>&1 && ufw status >/dev/null 2>&1; then
+        info "Configuring UFW firewall..."
+        ufw allow "$port/tcp" >/dev/null 2>&1 || true
+        success "UFW rule added for port $port"
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        info "Configuring firewalld..."
+        firewall-cmd --permanent --add-port="$port/tcp" >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+        success "Firewalld rule added for port $port"
+    elif command -v iptables >/dev/null 2>&1; then
+        info "Configuring iptables..."
+        if ! iptables -C INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+            iptables -I INPUT -p tcp --dport "$port" -m conntrack --ctstate NEW -j ACCEPT >/dev/null 2>&1 || \
+            iptables -I INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 || true
+            # Try to save rules
+            iptables-save > /etc/iptables.rules 2>/dev/null || true
+        fi
+        success "Iptables rule added for port $port"
+    else
+        warn "No recognized firewall found. Please manually open port $port"
+    fi
+}
+
+update_selinux_for_port() {
+    local port="$1"
+    
+    if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" != "Disabled" ]; then
+        info "Updating SELinux for SSH port $port..."
+        if command -v semanage >/dev/null 2>&1; then
+            if ! semanage port -l | grep -E "ssh_port_t.*\b${port}\b" >/dev/null 2>&1; then
+                semanage port -a -t ssh_port_t -p tcp "$port" >/dev/null 2>&1 || \
+                semanage port -m -t ssh_port_t -p tcp "$port" >/dev/null 2>&1 || true
+                success "SELinux updated for port $port"
+            else
+                success "SELinux already allows SSH on port $port"
+            fi
+        else
+            warn "SELinux is enabled but semanage not available"
+        fi
+    fi
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SSH KEY MANAGEMENT
+# ═══════════════════════════════════════════════════════════════════════════
+
+setup_ssh_keys_menu() {
+    show_banner
+    echo -e "${BOLD}${GREEN}🔑 SSH Key Authentication Setup${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    
+    local choice
+    choice=$(choose_one "Select SSH Key Management Action:" \
+        "🔑 Generate new SSH key pair" \
+        "📤 Install public key for user" \
+        "📋 Show authorized keys" \
+        "🗑️ Remove authorized key" \
+        "🔄 Convert to key-only authentication" \
+        "🔙 Back to main menu")
+        
+    case "$choice" in
+        *"Generate new"*) generate_ssh_keypair ;;
+        *"Install public key"*) install_ssh_key ;;
+        *"Show authorized keys"*) show_authorized_keys ;;
+        *"Remove authorized key"*) remove_authorized_key ;;
+        *"Convert to key-only"*) convert_to_key_only ;;
+        *"Back to main menu"*) return ;;
+    esac
+}
+
+generate_ssh_keypair() {
+    echo -e "${BOLD}${BLUE}🔑 SSH Key Generation${RESET}"
+    echo
+    
+    local key_name
+    key_name=$(prompt "Enter key name" "id_rsa_$(date +%Y%m%d)")
+    
+    local key_type
+    key_type=$(choose_one "Select key type:" "rsa" "ed25519" "ecdsa")
+    
+    local key_size=""
+    if [[ "$key_type" == "rsa" ]]; then
+        key_size=$(choose_one "Select RSA key size:" "2048" "3072" "4096")
+    fi
+    
+    local key_path="/root/.ssh/$key_name"
+    
+    info "Generating $key_type SSH key pair..."
+    
+    mkdir -p /root/.ssh
+    chmod 700 /root/.ssh
+    
+    if [[ "$key_type" == "rsa" ]]; then
+        ssh-keygen -t rsa -b "$key_size" -f "$key_path" -N "" -C "Generated by SSH Security Manager"
+    else
+        ssh-keygen -t "$key_type" -f "$key_path" -N "" -C "Generated by SSH Security Manager"
+    fi
+    
+    success "SSH key pair generated!"
+    echo -e "${CYAN}Private key:${RESET} $key_path"
+    echo -e "${CYAN}Public key:${RESET} $key_path.pub"
+    echo
+    echo -e "${YELLOW}Public key content:${RESET}"
+    echo -e "${DIM}$(cat "$key_path.pub")${RESET}"
+    
+    read -p "Press Enter to continue..."
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# ADVANCED SSH CONFIGURATION
+# ═══════════════════════════════════════════════════════════════════════════
+
+advanced_config_menu() {
+    show_banner
+    echo -e "${BOLD}${BLUE}⚙️ Advanced SSH Configuration${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    
+    local choice
+    choice=$(choose_one "Select advanced configuration:" \
+        "⏰ Configure connection timeouts" \
+        "🔢 Set connection limits" \
+        "📝 Configure SSH banner" \
+        "🌐 Configure allowed users/groups" \
+        "🔒 Configure protocol settings" \
+        "📊 View current configuration" \
+        "🔙 Back to main menu")
+        
+    case "$choice" in
+        *"Configure connection timeouts"*) configure_timeouts ;;
+        *"Set connection limits"*) configure_connection_limits ;;
+        *"Configure SSH banner"*) configure_ssh_banner ;;
+        *"Configure allowed users"*) configure_allowed_users ;;
+        *"Configure protocol settings"*) configure_protocol_settings ;;
+        *"View current configuration"*) view_current_config ;;
+        *"Back to main menu"*) return ;;
+    esac
+}
+
+configure_timeouts() {
+    echo -e "${BOLD}${YELLOW}⏰ Configure Connection Timeouts${RESET}"
+    echo
+    
+    local client_alive_interval
+    client_alive_interval=$(prompt "ClientAliveInterval (seconds)" "300")
+    
+    local client_alive_count_max
+    client_alive_count_max=$(prompt "ClientAliveCountMax (retries)" "2")
+    
+    local login_grace_time
+    login_grace_time=$(prompt "LoginGraceTime (seconds)" "60")
+    
+    create_backup "timeout_configuration"
+    
+    apply_ssh_setting "ClientAliveInterval" "$client_alive_interval"
+    apply_ssh_setting "ClientAliveCountMax" "$client_alive_count_max"
+    apply_ssh_setting "LoginGraceTime" "$login_grace_time"
+    
+    if safe_reload_ssh; then
+        success "Timeout settings updated successfully"
+    else
+        error "Failed to update timeout settings"
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+configure_connection_limits() {
+    echo -e "${BOLD}${RED}🔢 Configure Connection Limits${RESET}"
+    echo
+    
+    local max_auth_tries
+    max_auth_tries=$(prompt "MaxAuthTries (authentication attempts)" "3")
+    
+    local max_sessions
+    max_sessions=$(prompt "MaxSessions (concurrent sessions per connection)" "10")
+    
+    local max_startups
+    max_startups=$(prompt "MaxStartups (concurrent unauthenticated connections)" "10:30:100")
+    
+    create_backup "connection_limits"
+    
+    apply_ssh_setting "MaxAuthTries" "$max_auth_tries"
+    apply_ssh_setting "MaxSessions" "$max_sessions"
+    apply_ssh_setting "MaxStartups" "$max_startups"
+    
+    if safe_reload_ssh; then
+        success "Connection limits updated successfully"
+    else
+        error "Failed to update connection limits"
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+configure_ssh_banner() {
+    echo -e "${BOLD}${PURPLE}📝 Configure SSH Banner${RESET}"
+    echo
+    
+    local banner_choice
+    banner_choice=$(choose_one "Select banner option:" \
+        "📝 Create custom banner" \
+        "🚫 Disable banner" \
+        "📄 Use existing file")
+    
+    case "$banner_choice" in
+        *"Create custom banner"*)
+            local banner_file="/etc/ssh/banner.txt"
+            echo -e "${CYAN}Enter your custom banner message (press Ctrl+D when done):${RESET}"
+            cat > "$banner_file"
+            chmod 644 "$banner_file"
+            
+            create_backup "custom_banner"
+            apply_ssh_setting "Banner" "$banner_file"
+            ;;
+        *"Disable banner"*)
+            create_backup "disable_banner"
+            sed -i "/^[[:space:]]*Banner/d" "$SSHD_CONFIG"
+            ;;
+        *"Use existing file"*)
+            local existing_file
+            existing_file=$(prompt "Enter path to banner file" "/etc/issue.net")
+            if [[ -f "$existing_file" ]]; then
+                create_backup "existing_banner"
+                apply_ssh_setting "Banner" "$existing_file"
+            else
+                error "File $existing_file does not exist"
+                return
+            fi
+            ;;
+    esac
+    
+    if safe_reload_ssh; then
+        success "SSH banner configuration updated"
+    else
+        error "Failed to update SSH banner"
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+view_current_config() {
+    echo -e "${BOLD}${CYAN}📊 Current SSH Configuration${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..60})${RESET}"
+    echo
+    
+    echo -e "${BOLD}Key Settings:${RESET}"
+    grep -E "^[[:space:]]*(Port|PermitRootLogin|PasswordAuthentication|PubkeyAuthentication|ClientAliveInterval|MaxAuthTries)" "$SSHD_CONFIG" 2>/dev/null || echo "No key settings found"
+    
+    echo
+    echo -e "${BOLD}All Active Settings:${RESET}"
+    echo -e "${DIM}$(printf '─%.0s' {1..40})${RESET}"
+    grep -v "^#" "$SSHD_CONFIG" | grep -v "^$" | head -20
+    
+    read -p "Press Enter to continue..."
+}
+
+configure_allowed_users() {
+    echo -e "${BOLD}${GREEN}🌐 Configure Allowed Users/Groups${RESET}"
+    echo
+    
+    local config_type
+    config_type=$(choose_one "Select access control type:" \
+        "👥 Allow specific users" \
+        "🚫 Deny specific users" \
+        "👥 Allow specific groups" \
+        "🚫 Deny specific groups")
+    
+    case "$config_type" in
+        *"Allow specific users"*)
+            local users
+            users=$(prompt "Enter usernames (space-separated)" "")
+            if [[ -n "$users" ]]; then
+                create_backup "allow_users"
+                apply_ssh_setting "AllowUsers" "$users"
+            fi
+            ;;
+        *"Deny specific users"*)
+            local users
+            users=$(prompt "Enter usernames (space-separated)" "")
+            if [[ -n "$users" ]]; then
+                create_backup "deny_users"
+                apply_ssh_setting "DenyUsers" "$users"
+            fi
+            ;;
+        *"Allow specific groups"*)
+            local groups
+            groups=$(prompt "Enter group names (space-separated)" "")
+            if [[ -n "$groups" ]]; then
+                create_backup "allow_groups"
+                apply_ssh_setting "AllowGroups" "$groups"
+            fi
+            ;;
+        *"Deny specific groups"*)
+            local groups
+            groups=$(prompt "Enter group names (space-separated)" "")
+            if [[ -n "$groups" ]]; then
+                create_backup "deny_groups"
+                apply_ssh_setting "DenyGroups" "$groups"
+            fi
+            ;;
+    esac
+    
+    if safe_reload_ssh; then
+        success "User/group access control updated"
+    else
+        error "Failed to update access control"
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+configure_protocol_settings() {
+    echo -e "${BOLD}${BLUE}🔒 Configure Protocol Settings${RESET}"
+    echo
+    
+    local setting_choice
+    setting_choice=$(choose_one "Select protocol setting:" \
+        "🔐 Configure encryption ciphers" \
+        "🔑 Configure key exchange algorithms" \
+        "📝 Configure MAC algorithms" \
+        "🌐 Configure host key algorithms")
+    
+    case "$setting_choice" in
+        *"encryption ciphers"*)
+            local ciphers
+            ciphers=$(prompt "Enter ciphers (comma-separated)" "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com")
+            create_backup "configure_ciphers"
+            apply_ssh_setting "Ciphers" "$ciphers"
+            ;;
+        *"key exchange"*)
+            local kex
+            kex=$(prompt "Enter KexAlgorithms" "curve25519-sha256@libssh.org,diffie-hellman-group16-sha512")
+            create_backup "configure_kex"
+            apply_ssh_setting "KexAlgorithms" "$kex"
+            ;;
+        *"MAC algorithms"*)
+            local macs
+            macs=$(prompt "Enter MACs" "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com")
+            create_backup "configure_macs"
+            apply_ssh_setting "MACs" "$macs"
+            ;;
+        *"host key"*)
+            local host_key_algos
+            host_key_algos=$(prompt "Enter HostKeyAlgorithms" "ssh-ed25519,rsa-sha2-256,rsa-sha2-512")
+            create_backup "configure_host_keys"
+            apply_ssh_setting "HostKeyAlgorithms" "$host_key_algos"
+            ;;
+    esac
+    
+    if safe_reload_ssh; then
+        success "Protocol settings updated successfully"
+    else
+        error "Failed to update protocol settings"
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SSH HARDENING FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════
+
+harden_ssh_menu() {
+    show_banner
+    echo -e "${BOLD}${PURPLE}🛡️ SSH Hardening Options${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    
+    local choice
+    choice=$(choose_one "Select hardening action:" \
+        "🔐 Complete SSH Hardening (Recommended)" \
+        "🚫 Disable root login only" \
+        "🔑 Disable password authentication only" \
+        "⏰ Configure connection timeouts" \
+        "🔢 Limit connection attempts" \
+        "📝 Configure custom SSH banner" \
+        "🔙 Back to main menu")
+        
+    case "$choice" in
+        *"Complete SSH Hardening"*) complete_ssh_hardening ;;
+        *"Disable root login"*) disable_root_login ;;
+        *"Disable password authentication"*) disable_password_auth ;;
+        *"Configure connection timeouts"*) configure_timeouts ;;
+        *"Limit connection attempts"*) configure_connection_limits ;;
+        *"Configure custom SSH banner"*) configure_ssh_banner ;;
+        *"Back to main menu"*) return ;;
+    esac
+}
+
+complete_ssh_hardening() {
+    echo -e "${BOLD}${RED}🛡️ Complete SSH Hardening${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    echo
+    echo -e "${YELLOW}This will apply the following security measures:${RESET}"
+    echo -e "• Disable root login"
+    echo -e "• Disable password authentication (key-only)"
+    echo -e "• Disable empty passwords"
+    echo -e "• Configure secure ciphers and algorithms"
+    echo -e "• Set connection timeouts"
+    echo -e "• Limit authentication attempts"
+    echo -e "• Disable X11 forwarding"
+    echo -e "• Enable strict mode"
+    echo
+    warn "This is a comprehensive security lockdown!"
+    echo -e "${RED}Make sure you have SSH keys configured before proceeding!${RESET}"
+    echo
+    
+    if ! prompt_yes_no "Continue with complete SSH hardening?" "n"; then
+        info "Hardening cancelled"
+        return
+    fi
+    
+    create_backup "complete_hardening"
+    
+    info "Applying comprehensive SSH hardening..."
+    
+    # Apply all hardening measures
+    apply_ssh_setting "PermitRootLogin" "no"
+    apply_ssh_setting "PasswordAuthentication" "no"
+    apply_ssh_setting "PermitEmptyPasswords" "no"
+    apply_ssh_setting "PubkeyAuthentication" "yes"
+    apply_ssh_setting "AuthorizedKeysFile" ".ssh/authorized_keys"
+    apply_ssh_setting "X11Forwarding" "no"
+    apply_ssh_setting "AllowTcpForwarding" "no"
+    apply_ssh_setting "AllowAgentForwarding" "no"
+    apply_ssh_setting "PermitTunnel" "no"
+    apply_ssh_setting "StrictModes" "yes"
+    apply_ssh_setting "MaxAuthTries" "3"
+    apply_ssh_setting "ClientAliveInterval" "300"
+    apply_ssh_setting "ClientAliveCountMax" "2"
+    apply_ssh_setting "LoginGraceTime" "60"
+    apply_ssh_setting "Protocol" "2"
+    
+    # Secure ciphers and algorithms
+    apply_ssh_setting "Ciphers" "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr"
+    apply_ssh_setting "MACs" "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512"
+    apply_ssh_setting "KexAlgorithms" "curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512"
+    
+    if safe_reload_ssh; then
+        success "SSH hardening completed successfully!"
+        echo
+        echo -e "${BOLD}${GREEN}🎉 Your SSH service is now significantly more secure!${RESET}"
+        echo -e "${YELLOW}${WARN} Remember: Only key-based authentication is now allowed${RESET}"
+    else
+        error "SSH hardening failed. Configuration rolled back."
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+apply_ssh_setting() {
+    local setting="$1"
+    local value="$2"
+    
+    # Remove existing setting
+    sed -i "/^[[:space:]]*${setting}/d" "$SSHD_CONFIG"
+    
+    # Add new setting
+    echo "$setting $value" >> "$SSHD_CONFIG"
+    
+    debug "Applied: $setting $value"
+}
+
+disable_root_login() {
+    echo -e "${BOLD}${RED}🔐 Disable Root Login${RESET}"
+    echo
+    warn "This will prevent direct root login via SSH"
+    echo -e "Make sure you have a non-root user with sudo access!"
+    
+    if prompt_yes_no "Disable root login?" "y"; then
+        create_backup "disable_root_login"
+        apply_ssh_setting "PermitRootLogin" "no"
+        
+        if safe_reload_ssh; then
+            success "Root login disabled successfully"
+        else
+            error "Failed to disable root login"
+        fi
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+disable_password_auth() {
+    echo -e "${BOLD}${YELLOW}🔑 Disable Password Authentication${RESET}"
+    echo
+    warn "This will disable password authentication (key-only access)"
+    echo -e "Make sure you have SSH keys configured!"
+    
+    if prompt_yes_no "Disable password authentication?" "n"; then
+        create_backup "disable_password_auth"
+        apply_ssh_setting "PasswordAuthentication" "no"
+        apply_ssh_setting "PubkeyAuthentication" "yes"
+        
+        if safe_reload_ssh; then
+            success "Password authentication disabled successfully"
+        else
+            error "Failed to disable password authentication"
+        fi
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# MONITORING AND AUDIT FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════
+
+security_audit_menu() {
+    show_banner
+    echo -e "${BOLD}${CYAN}📊 SSH Security Audit${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    
+    local choice
+    choice=$(choose_one "Select audit action:" \
+        "🔍 Complete security audit" \
+        "📈 Show SSH statistics" \
+        "🚨 Check for suspicious activity" \
+        "📋 Generate security report" \
+        "🔙 Back to main menu")
+        
+    case "$choice" in
+        *"Complete security audit"*) run_security_audit ;;
+        *"Show SSH statistics"*) show_ssh_statistics ;;
+        *"Check for suspicious activity"*) check_suspicious_activity ;;
+        *"Generate security report"*) generate_security_report ;;
+        *"Back to main menu"*) return ;;
+    esac
+}
+
+run_security_audit() {
+    echo -e "${BOLD}${BLUE}🔍 SSH Security Audit${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..60})${RESET}"
+    
+    info "Running comprehensive SSH security audit..."
+    echo
+    
+    # Check SSH service status
+    echo -e "${BOLD}Service Status:${RESET}"
+    if systemctl is-active --quiet ssh 2>/dev/null || systemctl is-active --quiet sshd 2>/dev/null; then
+        echo -e "${GREEN}${CHECK} SSH service is running${RESET}"
+    else
+        echo -e "${RED}${CROSS} SSH service is not running${RESET}"
+    fi
+    
+    # Check configuration security
+    echo -e "\n${BOLD}Configuration Security:${RESET}"
+    
+    local root_login
+    root_login=$(awk '/^[[:space:]]*PermitRootLogin/ {print $2; exit}' "$SSHD_CONFIG" 2>/dev/null || echo "yes")
+    if [[ "$root_login" == "no" ]]; then
+        echo -e "${GREEN}${CHECK} Root login is disabled${RESET}"
+    else
+        echo -e "${RED}${CROSS} Root login is enabled (Risk)${RESET}"
+    fi
+    
+    local pwd_auth
+    pwd_auth=$(awk '/^[[:space:]]*PasswordAuthentication/ {print $2; exit}' "$SSHD_CONFIG" 2>/dev/null || echo "yes")
+    if [[ "$pwd_auth" == "no" ]]; then
+        echo -e "${GREEN}${CHECK} Password authentication is disabled${RESET}"
+    else
+        echo -e "${YELLOW}${WARN} Password authentication is enabled${RESET}"
+    fi
+    
+    local protocol
+    protocol=$(awk '/^[[:space:]]*Protocol/ {print $2; exit}' "$SSHD_CONFIG" 2>/dev/null || echo "2")
+    if [[ "$protocol" == "2" ]]; then
+        echo -e "${GREEN}${CHECK} Using SSH Protocol 2${RESET}"
+    else
+        echo -e "${RED}${CROSS} Using outdated SSH protocol${RESET}"
+    fi
+    
+    # Check for default port
+    local current_ports
+    current_ports=$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' "$SSHD_CONFIG" 2>/dev/null)
+    if [[ "$current_ports" == "22" ]] || [[ -z "$current_ports" ]]; then
+        echo -e "${YELLOW}${WARN} Using default SSH port (22)${RESET}"
+    else
+        echo -e "${GREEN}${CHECK} Using non-default SSH port(s): $current_ports${RESET}"
+    fi
+    
+    # Check key authentication
+    local key_auth
+    key_auth=$(awk '/^[[:space:]]*PubkeyAuthentication/ {print $2; exit}' "$SSHD_CONFIG" 2>/dev/null || echo "yes")
+    if [[ "$key_auth" == "yes" ]]; then
+        echo -e "${GREEN}${CHECK} Public key authentication is enabled${RESET}"
+    else
+        echo -e "${YELLOW}${WARN} Public key authentication is disabled${RESET}"
+    fi
+    
+    echo -e "\n${BOLD}Network Security:${RESET}"
+    
+    # Check for fail2ban
+    if systemctl is-active --quiet fail2ban 2>/dev/null; then
+        echo -e "${GREEN}${CHECK} Fail2ban is active${RESET}"
+    else
+        echo -e "${YELLOW}${WARN} Fail2ban is not active${RESET}"
+    fi
+    
+    # Check active connections
+    local active_sessions
+    active_sessions=$(who | wc -l)
+    echo -e "${CYAN}${INFO} Active SSH sessions: $active_sessions${RESET}"
+    
+    echo -e "${DIM}$(printf '═%.0s' {1..60})${RESET}"
+    
+    read -p "Press Enter to continue..."
+}
+
+exit_gracefully() {
+    echo
+    echo -e "${BOLD}${GREEN}👋 Thank you for using SSH Security Manager!${RESET}"
+    echo -e "${DIM}Remember to regularly audit your SSH configuration for security.${RESET}"
+    echo
+    cleanup
+    exit 0
+}
+
+# Handle command line arguments
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    print_usage
+    exit 0
+fi
+
+if [ "${1:-}" = "-v" ] || [ "${1:-}" = "--version" ]; then
+    echo -e "${BOLD}${CYAN}SSH Security Manager v2.0${RESET}"
+    exit 0
+fi
+
+if [ "${1:-}" = "--audit" ]; then
+    run_security_audit
+    exit 0
+fi
+
+if [ "${1:-}" = "--backup" ]; then
+    create_backup "manual"
+    exit 0
+fi
+
+# ═══════════════════════════════════════════════════════════════════════════
+# ADDITIONAL HELPER FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════
+
+install_ssh_key() {
+    echo -e "${BOLD}${GREEN}📤 Install SSH Public Key${RESET}"
+    echo
+    
+    local username
+    username=$(prompt "Enter username to install key for" "root")
+    
+    local user_home
+    if [[ "$username" == "root" ]]; then
+        user_home="/root"
+    else
+        user_home="/home/$username"
+    fi
+    
+    if [[ ! -d "$user_home" ]]; then
+        error "User home directory $user_home does not exist"
+        return
+    fi
+    
+    local key_content
+    echo -e "${CYAN}Paste the public key content:${RESET}"
+    read -r key_content
+    
+    if [[ -z "$key_content" ]]; then
+        warn "No key content provided"
+        return
+    fi
+    
+    # Create .ssh directory if it doesn't exist
+    mkdir -p "$user_home/.ssh"
+    chmod 700 "$user_home/.ssh"
+    
+    # Add key to authorized_keys
+    echo "$key_content" >> "$user_home/.ssh/authorized_keys"
+    chmod 600 "$user_home/.ssh/authorized_keys"
+    chown -R "$username:$username" "$user_home/.ssh" 2>/dev/null || true
+    
+    success "SSH key installed for user $username"
+    read -p "Press Enter to continue..."
+}
+
+show_authorized_keys() {
+    echo -e "${BOLD}${CYAN}📋 Authorized SSH Keys${RESET}"
+    echo
+    
+    local username
+    username=$(prompt "Enter username to show keys for" "root")
+    
+    local user_home
+    if [[ "$username" == "root" ]]; then
+        user_home="/root"
+    else
+        user_home="/home/$username"
+    fi
+    
+    local auth_keys_file="$user_home/.ssh/authorized_keys"
+    
+    if [[ -f "$auth_keys_file" ]]; then
+        echo -e "${GREEN}Authorized keys for user $username:${RESET}"
+        echo -e "${DIM}$(printf '─%.0s' {1..50})${RESET}"
+        cat -n "$auth_keys_file"
+        echo -e "${DIM}$(printf '─%.0s' {1..50})${RESET}"
+    else
+        warn "No authorized_keys file found for user $username"
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+backup_restore_menu() {
+    show_banner
+    echo -e "${BOLD}${YELLOW}💾 Backup & Restore${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    
+    local choice
+    choice=$(choose_one "Select backup/restore action:" \
+        "💾 Create backup now" \
+        "📋 List available backups" \
+        "🔄 Restore from backup" \
+        "🗑️ Clean old backups" \
+        "🔙 Back to main menu")
+        
+    case "$choice" in
+        *"Create backup"*) create_manual_backup ;;
+        *"List available backups"*) list_backups ;;
+        *"Restore from backup"*) restore_from_backup ;;
+        *"Clean old backups"*) clean_old_backups ;;
+        *"Back to main menu"*) return ;;
+    esac
+}
+
+create_manual_backup() {
+    echo -e "${BOLD}${BLUE}💾 Create Manual Backup${RESET}"
+    echo
+    
+    local reason
+    reason=$(prompt "Enter backup reason" "manual_backup")
+    
+    create_backup "$reason"
+    
+    success "Manual backup created successfully!"
+    read -p "Press Enter to continue..."
+}
+
+list_backups() {
+    echo -e "${BOLD}${CYAN}📋 Available Backups${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..80})${RESET}"
+    
+    if [[ -d "$BACKUP_DIR" ]]; then
+        local backup_count=0
+        for backup in "$BACKUP_DIR"/sshd_config.backup.*; do
+            if [[ -f "$backup" ]]; then
+                backup_count=$((backup_count + 1))
+                local backup_date
+                backup_date=$(date -r "$backup" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "Unknown")
+                local backup_size
+                backup_size=$(du -h "$backup" | cut -f1)
+                echo -e "${CYAN}$backup_count.${RESET} $(basename "$backup")"
+                echo -e "   ${DIM}Date: $backup_date | Size: $backup_size${RESET}"
+                
+                # Show manifest if available
+                local manifest="${backup}.manifest.txt"
+                if [[ -f "${backup%/*}/backup_manifest_${backup##*.}.txt" ]]; then
+                    local reason
+                    reason=$(grep "Reason:" "${backup%/*}/backup_manifest_${backup##*.}.txt" 2>/dev/null | cut -d' ' -f2- || echo "Unknown")
+                    echo -e "   ${DIM}Reason: $reason${RESET}"
+                fi
+                echo
+            fi
+        done
+        
+        if [[ $backup_count -eq 0 ]]; then
+            warn "No backups found in $BACKUP_DIR"
+        fi
+    else
+        warn "Backup directory does not exist: $BACKUP_DIR"
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+monitor_connections() {
+    show_banner
+    echo -e "${BOLD}${PURPLE}🔍 SSH Connection Monitor${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..80})${RESET}"
+    
+    echo -e "${BOLD}Current SSH Sessions:${RESET}"
+    who | grep pts
+    echo
+    
+    echo -e "${BOLD}Recent SSH Login Attempts:${RESET}"
+    echo -e "${DIM}Last 10 successful logins:${RESET}"
+    last -n 10 | grep -E "ssh|pts"
+    echo
+    
+    echo -e "${DIM}Last 10 failed login attempts:${RESET}"
+    lastb -n 10 2>/dev/null | head -10 || echo "No failed login data available"
+    echo
+    
+    echo -e "${BOLD}SSH Connection Statistics:${RESET}"
+    echo -e "${CYAN}Active connections:${RESET} $(who | grep pts 2>/dev/null | wc -l || echo 0)"
+    echo -e "${CYAN}SSH service uptime:${RESET} $(systemctl show --property=ActiveEnterTimestamp ssh 2>/dev/null | cut -d= -f2 || echo "Unknown")"
+    
+    read -p "Press Enter to continue..."
+}
+
+emergency_recovery_menu() {
+    show_banner
+    echo -e "${BOLD}${RED}🆘 Emergency Access Recovery${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..50})${RESET}"
+    echo
+    warn "Use these options if you're locked out or having access issues"
+    echo
+    
+    local choice
+    choice=$(choose_one "Select recovery action:" \
+        "🔄 Restore last backup" \
+        "🔓 Re-enable password authentication" \
+        "🔑 Re-enable root login" \
+        "📖 Show recovery instructions" \
+        "🔙 Back to main menu")
+        
+    case "$choice" in
+        *"Restore last backup"*) emergency_restore ;;
+        *"Re-enable password authentication"*) emergency_enable_password ;;
+        *"Re-enable root login"*) emergency_enable_root ;;
+        *"Show recovery instructions"*) show_recovery_instructions ;;
+        *"Back to main menu"*) return ;;
+    esac
+}
+
+emergency_restore() {
+    echo -e "${BOLD}${RED}🔄 Emergency Restore${RESET}"
+    echo
+    warn "This will restore the most recent backup"
+    
+    if prompt_yes_no "Proceed with emergency restore?" "y"; then
+        local latest_backup
+        latest_backup=$(find "$BACKUP_DIR" -name "sshd_config.backup.*" -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
+        
+        if [[ -n "$latest_backup" && -f "$latest_backup" ]]; then
+            cp "$latest_backup" "$SSHD_CONFIG"
+            systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+            success "Emergency restore completed from: $(basename "$latest_backup")"
+        else
+            error "No backup found to restore"
+        fi
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+emergency_enable_password() {
+    echo -e "${BOLD}${YELLOW}🔓 Emergency: Enable Password Authentication${RESET}"
+    echo
+    warn "This will temporarily re-enable password authentication"
+    
+    if prompt_yes_no "Enable password authentication for emergency access?" "y"; then
+        apply_ssh_setting "PasswordAuthentication" "yes"
+        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+        success "Password authentication enabled"
+        warn "Remember to disable it again after regaining access!"
+    fi
+    
+    read -p "Press Enter to continue..."
+}
+
+show_recovery_instructions() {
+    echo -e "${BOLD}${CYAN}📖 Emergency Recovery Instructions${RESET}"
+    echo -e "${DIM}$(printf '═%.0s' {1..60})${RESET}"
+    echo
+    echo -e "${BOLD}If you're locked out of SSH:${RESET}"
+    echo -e "1. Access via console/VNC/physical access"
+    echo -e "2. Run this script with emergency options"
+    echo -e "3. Or manually edit: $SSHD_CONFIG"
+    echo
+    echo -e "${BOLD}Quick manual fixes:${RESET}"
+    echo -e "${CYAN}Re-enable password auth:${RESET}"
+    echo -e "   sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/' $SSHD_CONFIG"
+    echo
+    echo -e "${CYAN}Re-enable root login:${RESET}"
+    echo -e "   sed -i 's/PermitRootLogin no/PermitRootLogin yes/' $SSHD_CONFIG"
+    echo
+    echo -e "${CYAN}Restart SSH service:${RESET}"
+    echo -e "   systemctl restart ssh"
+    echo
+    echo -e "${BOLD}Backup locations:${RESET}"
+    echo -e "   $BACKUP_DIR"
+    echo -e "${DIM}$(printf '═%.0s' {1..60})${RESET}"
+    
+    read -p "Press Enter to continue..."
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# MAIN EXECUTION
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Ensure config exists
+if [[ ! -f "$SSHD_CONFIG" ]]; then
+    error "$SSHD_CONFIG not found."
+fi
+
+# Create backup directory
+mkdir -p "$BACKUP_DIR"
+
+# Start main menu
+main_menu

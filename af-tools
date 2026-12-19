@@ -1,0 +1,728 @@
+#!/usr/bin/env bash
+
+# Enable strict mode but handle errors gracefully
+set -euo pipefail
+
+# ============================================================================
+# 🚀 AF Mail & Security Analyzer v3.0 - Interactive Edition
+# ============================================================================
+# Beautiful, interactive diagnostic toolkit for mail servers & system security
+# 
+# Features:
+#   ✨ Fully interactive with beautiful terminal UI
+#   📧 Real-time mail server diagnostics (Exim4/Dovecot)
+#   🔒 Live security vulnerability assessment
+#   📊 Instant analysis reports with recommendations
+#   🌐 Interactive DNS/PTR/RBL validation
+#   📈 Live performance & queue monitoring
+#   🛡️ Ubuntu security checks with suggestions
+#   🚫 Fail2ban analysis with recommendations
+#   💡 Smart suggestions and guided fixes
+# ============================================================================
+
+AF_VERSION="3.2"
+
+# Script directory and configuration
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Colors and formatting (honours NO_COLOR and non-terminal output)
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+MAGENTA='\033[0;35m'
+CYAN='\033[0;36m'
+WHITE='\033[1;37m'
+BOLD='\033[1m'
+DIM='\033[2m'
+RESET='\033[0m'
+
+if [[ -n "${NO_COLOR:-}" || "${AF_NO_COLOR:-0}" == "1" ]]; then
+    RED='' GREEN='' YELLOW='' BLUE='' MAGENTA='' CYAN='' WHITE='' BOLD='' DIM='' RESET=''
+fi
+MODULE_TIMEOUT="${AF_MODULE_TIMEOUT:-300}"
+WORST_EXIT=0
+
+# Emoji icons for status
+SUCCESS_ICON="✅"
+WARNING_ICON="⚠️"
+ERROR_ICON="❌"
+INFO_ICON="ℹ️"
+CRITICAL_ICON="🚨"
+SECURITY_ICON="🛡️"
+MAIL_ICON="📧"
+NETWORK_ICON="🌐"
+SYSTEM_ICON="💻"
+REPORT_ICON="📊"
+SUGGESTION_ICON="💡"
+
+# Global variables
+COMMANDS_DIR="$SCRIPT_DIR/commands"
+CURRENT_SESSION_DATA=()
+SESSION_RESULTS=()
+
+# ---------------------------------------------------------------------------
+# Plugin registry: modules describe themselves with "# AF-*" header lines.
+#   AF-TITLE / AF-DESC / AF-CATEGORY / AF-ICON / AF-TAGS
+#   AF-APPLIES: facts (see lib/detect.sh); module runs only if ANY matches, "!fact" excludes.
+# Sources: commands/NN-name.sh (built in) and plugins/*.sh (your own drop-ins).
+# ---------------------------------------------------------------------------
+declare -A MODULES MOD_CAT MOD_APPLIES MOD_TAGS MOD_PATH
+AVAILABLE_MODULES=()
+declare -A SESSION_MSG SESSION_STATE
+PLUGINS_DIR="$SCRIPT_DIR/plugins"
+
+af_meta() {   # af_meta <file> <KEY>
+    sed -n "1,40s/^# AF-$2:[[:space:]]*//p" "$1" | head -1
+}
+
+load_registry() {
+    local f id title desc cat icon
+    AVAILABLE_MODULES=()
+    while IFS= read -r f; do
+        [[ -f "$f" ]] || continue
+        id="$(basename "$f" .sh)"
+        title="$(af_meta "$f" TITLE)"; desc="$(af_meta "$f" DESC)"
+        cat="$(af_meta "$f" CATEGORY)"; icon="$(af_meta "$f" ICON)"
+        MODULES["$id"]="${icon:-🔧}|${title:-$id}|${desc:-No description}"
+        MOD_CAT["$id"]="${cat:-misc}"
+        MOD_APPLIES["$id"]="$(af_meta "$f" APPLIES)"
+        MOD_TAGS["$id"]="$(af_meta "$f" TAGS)"
+        MOD_PATH["$id"]="$f"
+        AVAILABLE_MODULES+=("$id")
+    done < <( { ls "$COMMANDS_DIR"/[0-9][0-9]-*.sh 2>/dev/null; ls "$PLUGINS_DIR"/*.sh 2>/dev/null; } | sort -t/ -k1,1 -s | awk -F/ '{print $NF" "$0}' | sort | awk '{print $2}')
+    # report-style modules (recommendations) always run last
+    local normal=() last=() m
+    for m in "${AVAILABLE_MODULES[@]}"; do
+        if [[ "${MOD_CAT[$m]}" == report ]]; then last+=("$m"); else normal+=("$m"); fi
+    done
+    AVAILABLE_MODULES=("${normal[@]}" "${last[@]}")
+    TOTAL_MODULES=${TOTAL_MODULES:-0}
+}
+
+# Does this module apply to the detected server? (always true when forced with --all / -m)
+module_applies() { af_applies "${MOD_APPLIES[$1]:-}"; }
+
+# select_modules <mode> [arg]  -> fills SELECTED (applicable) and NOT_APPLICABLE arrays
+select_modules() {
+    local mode="$1" arg="${2:-}" m ok
+    SELECTED=(); NOT_APPLICABLE=()
+    for m in "${AVAILABLE_MODULES[@]}"; do
+        ok=0
+        case "$mode" in
+            all|scan) ok=1 ;;
+            security) [[ ",${MOD_TAGS[$m]// /}," == *",security,"* ]] && ok=1 ;;
+            quick)    [[ ",${MOD_TAGS[$m]// /}," == *",quick,"* ]] && ok=1 ;;
+            tag)      [[ ",${MOD_TAGS[$m]// /}," == *",$arg,"* ]] && ok=1 ;;
+            category) [[ "${MOD_CAT[$m]}" == "$arg" ]] && ok=1 ;;
+        esac
+        [[ $ok -eq 1 ]] || continue
+        if [[ "$mode" == all ]] || module_applies "$m"; then SELECTED+=("$m"); else NOT_APPLICABLE+=("$m"); fi
+    done
+}
+
+# ============================================================================
+# Beautiful Terminal UI Functions
+# ============================================================================
+
+# Print beautiful banner
+print_banner() {
+    [[ -t 1 ]] && clear || true
+    echo -e "${BOLD}${CYAN}"
+    echo "╔══════════════════════════════════════════════════════════════════════╗"
+    echo "║                                                                      ║"
+    echo "║            🚀 AF Server Tools v3.2                      ║"
+    echo "║                     Modular & Auto-detecting                             ║"
+    echo "║                                                                      ║"
+    echo "║      Real-time diagnostics with beautiful interactive reports        ║"
+    echo "║                                                                      ║"
+    echo "╚══════════════════════════════════════════════════════════════════════╝"
+    echo -e "${RESET}"
+    echo
+    echo -e "${GREEN}🌐 Server: ${BOLD}$(hostname -f 2>/dev/null || hostname)${RESET}"
+    echo -e "${GREEN}📧 Domain: ${BOLD}$(hostname -d 2>/dev/null || echo "localhost")${RESET}"
+    echo -e "${BLUE}⏰ Time: ${BOLD}$(date '+%Y-%m-%d %H:%M:%S')${RESET}"
+    echo
+}
+
+# Print section header with emoji
+print_section_header() {
+    local title="$1"
+    local emoji="$2"
+    echo -e "\n${BOLD}${CYAN}${emoji} ${title}${RESET}"
+    echo -e "${CYAN}$(printf '━%.0s' {1..70})${RESET}"
+}
+
+# Print module status with beautiful formatting
+print_module_status() {
+    local module="$1"
+    local status="$2"
+    local message="$3"
+    
+    local icon
+    local color
+    
+    case "$status" in
+        "SUCCESS"|"PASS")
+            icon="$SUCCESS_ICON"
+            color="$GREEN"
+            ;;
+        "WARNING"|"WARN")
+            icon="$WARNING_ICON"
+            color="$YELLOW"
+            ;;
+        "ERROR"|"FAIL")
+            icon="$ERROR_ICON"
+            color="$RED"
+            ;;
+        "CRITICAL")
+            icon="$CRITICAL_ICON"
+            color="$RED$BOLD"
+            ;;
+        *)
+            icon="$INFO_ICON"
+            color="$BLUE"
+            ;;
+    esac
+    
+    echo -e "${color}${icon} ${message}${RESET}"
+}
+
+# Progress bar function
+show_progress() {
+    [[ -t 1 ]] || return 0
+    local current="$1"
+    local total="$2"
+    local description="$3"
+    
+    local percentage=$((current * 100 / total))
+    local filled=$((current * 50 / total))
+    local empty=$((50 - filled))
+    
+    printf "\r${BLUE}${description}: ["
+    printf "%*s" $filled | tr ' ' '█'
+    printf "%*s" $empty | tr ' ' '░'
+    printf "] %d%% (%d/%d)${RESET}" $percentage $current $total
+    
+    if [[ $current -eq $total ]]; then
+        echo
+    fi
+}
+
+# Execute single module with beautiful output
+execute_module() {
+    local module_id="$1"
+    local module_file="${MOD_PATH[$module_id]:-$COMMANDS_DIR/${module_id}.sh}"
+    
+    # Parse module info
+    local module_info="${MODULES[$module_id]}"
+    local emoji=$(echo "$module_info" | cut -d'|' -f1)
+    local name=$(echo "$module_info" | cut -d'|' -f2)
+    local description=$(echo "$module_info" | cut -d'|' -f3)
+    
+    print_section_header "$name Analysis" "$emoji"
+    
+    echo -e "${DIM}$description${RESET}"
+    echo
+    
+    # Check if module exists
+    if [[ ! -f "$module_file" ]]; then
+        print_module_status "$module_id" "ERROR" "Module file not found: $module_file"
+        return 1
+    fi
+    
+    # Make executable if needed
+    if [[ ! -x "$module_file" ]]; then
+        chmod +x "$module_file" 2>/dev/null
+    fi
+    
+    # Show loading message
+    echo -e "${CYAN}🔄 Analyzing... Please wait${RESET}"
+    echo
+    
+    # Execute module with a timeout. Exit codes: 0=PASS/INFO, 1=WARN, 2=FAIL, other=error
+    local output exit_code=0
+    local -a runner=("$module_file")
+    command -v timeout >/dev/null 2>&1 && runner=(timeout "$MODULE_TIMEOUT" "$module_file")
+    local started; started=$(date +%s)
+    output=$("${runner[@]}" 2>&1) || exit_code=$?
+
+    # Many modules return 0 and report severity via their stored result; honour the worse of the two
+    if [[ $exit_code -le 2 ]]; then
+        local rf rstat
+        rf=$(ls -t "${AF_REPORTS_DIR:-$SCRIPT_DIR/reports}/summaries/${module_id}"-*.result 2>/dev/null | head -1 || true)
+        if [[ -n "$rf" && $(stat -c %Y "$rf") -ge $started ]]; then
+            rstat=$( ( STATUS=""; source "$rf" 2>/dev/null; echo "$STATUS" ) )
+            case "$rstat" in
+                FAIL) [[ $exit_code -lt 2 ]] && exit_code=2 ;;
+                WARN) [[ $exit_code -lt 1 ]] && exit_code=1 ;;
+            esac
+        fi
+    fi
+
+    if [[ $exit_code -le 2 ]]; then
+        display_module_results "$module_id" "$output" "$name" "$emoji" "$exit_code"
+    elif [[ $exit_code -eq 124 ]]; then
+        print_module_status "$module_id" "ERROR" "Module timed out after ${MODULE_TIMEOUT}s"
+        SESSION_RESULTS+=("$module_id:$name:ERROR")
+    else
+        print_module_status "$module_id" "ERROR" "Module execution failed (exit code: $exit_code)"
+        echo -e "${RED}Error output:${RESET}"
+        echo -e "${DIM}$output${RESET}"
+        SESSION_RESULTS+=("$module_id:$name:ERROR")
+    fi
+    [[ $exit_code -gt $WORST_EXIT ]] && WORST_EXIT=$exit_code
+    # Analysis finding (1/2) is not an execution failure
+    [[ $exit_code -le 2 ]] && return 0
+    return "$exit_code"
+}
+
+# Display module results in beautiful format
+display_module_results() {
+    local module_id="$1"
+    local output="$2"
+    local name="$3"
+    local emoji="$4"
+    local rc="${5:-0}"
+    
+    # Clean the output by removing log lines and extracting meaningful content
+    local clean_output=$(echo "$output" | grep -v "\[INFO\]\|\[WARN\]\|\[ERROR\]" | grep -v "AF Common Library\|Report Generator\|Session ID\|Cleanup initiated")
+    
+    # Extract section headers and results
+    local section_content=$(echo "$clean_output" | grep -A 500 "▶ Section\|━━━━" | tail -n +3)
+    
+    # Status comes from the module's exit code (authoritative), not from grepping its text
+    local status="SUCCESS"
+    local status_message="Analysis completed successfully"
+    if [[ "$rc" -eq 2 ]]; then
+        status="CRITICAL"
+        status_message="Critical issues detected - immediate attention required"
+    elif [[ "$rc" -eq 1 ]]; then
+        status="WARNING"
+        status_message="Issues detected - review recommended"
+    fi
+    
+    # Display results
+    case "$status" in
+        "CRITICAL")
+            echo -e "${BOLD}${RED}${CRITICAL_ICON} $name Analysis - CRITICAL ISSUES FOUND${RESET}"
+            ;;
+        "WARNING")
+            echo -e "${BOLD}${YELLOW}${WARNING_ICON} $name Analysis - Issues Detected${RESET}"
+            ;;
+        *)
+            echo -e "${BOLD}${GREEN}${SUCCESS_ICON} $name Analysis Complete${RESET}"
+            ;;
+    esac
+    
+    echo
+    echo -e "${BLUE}📋 Analysis Results:${RESET}"
+    echo -e "${DIM}────────────────────────────────────────${RESET}"
+    
+    # Show the cleaned section content
+    if [[ -n "$section_content" ]]; then
+        echo "$section_content" | head -30
+    else
+        # Fallback to showing key indicators
+        echo "$clean_output" | grep -E "(✓|❌|⚠️|🚨|Found|detected|completed|ERROR|WARNING|SUCCESS)" | head -20
+    fi
+    
+    echo -e "${DIM}────────────────────────────────────────${RESET}"
+    echo
+    
+    # Store results for session summary
+    SESSION_RESULTS+=("$module_id:$name:$status")
+    SESSION_STATE["$module_id"]="$status"
+    local _rf; _rf=$(ls -t "${AF_REPORTS_DIR:-$SCRIPT_DIR/reports}/summaries/${module_id}"-*.result 2>/dev/null | head -1 || true)
+    [[ -n "$_rf" ]] && SESSION_MSG["$module_id"]=$( ( MESSAGE=""; source "$_rf" 2>/dev/null; echo "$MESSAGE" ) )
+    
+    # Show specific suggestions based on module and status
+    show_module_suggestions "$module_id" "$status" "$output"
+}
+
+# Show specific suggestions based on module results
+show_module_suggestions() {
+    local module_id="$1"
+    local status="$2"
+    local output="$3"
+    
+    echo -e "${CYAN}${SUGGESTION_ICON} Recommendations:${RESET}"
+    
+    case "$module_id" in
+        "09-queue-analysis")
+            if echo "$output" | grep -q "Large queue\|CRITICAL"; then
+                echo -e "${RED}• URGENT: Large mail queue detected - possible spam or relay issue${RESET}"
+                echo -e "${RED}• Check for compromised accounts immediately${RESET}"
+                echo -e "${RED}• Review SMTP authentication logs${RESET}"
+                echo -e "${RED}• Consider temporary mail flow restrictions${RESET}"
+            elif echo "$output" | grep -q "authentication failed"; then
+                echo -e "${YELLOW}• Monitor authentication failure patterns${RESET}"
+                echo -e "${YELLOW}• Consider implementing fail2ban for mail services${RESET}"
+            else
+                echo -e "${GREEN}• Mail queue is healthy - continue regular monitoring${RESET}"
+            fi
+            ;;
+        "02-mail-services")
+            if [[ "$status" == "CRITICAL" ]]; then
+                echo -e "${RED}• Review mail service configurations immediately${RESET}"
+                echo -e "${RED}• Check for security vulnerabilities${RESET}"
+            else
+                echo -e "${GREEN}• Mail services are properly configured${RESET}"
+                echo -e "${BLUE}• Keep services updated regularly${RESET}"
+            fi
+            ;;
+        "11-fail2ban-analysis")
+            if echo "$output" | grep -q "not installed\|inactive"; then
+                echo -e "${YELLOW}• Install and configure fail2ban for better security${RESET}"
+                echo -e "${YELLOW}• Enable mail-related protection jails${RESET}"
+            else
+                echo -e "${GREEN}• Fail2ban is providing good protection${RESET}"
+            fi
+            ;;
+        *)
+            if [[ "$status" == "CRITICAL" ]]; then
+                echo -e "${RED}• Address critical issues immediately${RESET}"
+                echo -e "${RED}• Review security implications${RESET}"
+            elif [[ "$status" == "WARNING" ]]; then
+                echo -e "${YELLOW}• Review warnings and plan improvements${RESET}"
+                echo -e "${YELLOW}• Monitor the situation closely${RESET}"
+            else
+                echo -e "${GREEN}• System component is functioning well${RESET}"
+                echo -e "${GREEN}• Continue regular monitoring${RESET}"
+            fi
+            ;;
+    esac
+    echo
+}
+
+# Run a list of modules (names) with progress; skipped modules are reported, not failed
+run_module_list() {
+    local title="$1"; shift
+    local list=("$@") total=${#list[@]} completed=0 failed_modules=() m
+    local start_time; start_time=$(date +%s)
+    print_section_header "$title" "🔍"
+    echo -e "${DIM}${total} module(s) selected for this server${RESET}"
+    if [[ ${#NOT_APPLICABLE[@]} -gt 0 ]]; then
+        echo -e "${DIM}Skipped (not applicable here): ${NOT_APPLICABLE[*]}${RESET}"
+        for m in "${NOT_APPLICABLE[@]}"; do local _i _t _d; IFS="|" read -r _i _t _d <<< "${MODULES[$m]}"; SESSION_STATE["$m"]="SKIPPED"; SESSION_RESULTS+=("$m:${_t//:/-}:SKIPPED"); done
+    fi
+    echo
+    for m in "${list[@]}"; do
+        show_progress "$completed" "$total" "Progress"
+        if execute_module "$m"; then completed=$((completed + 1)); else failed_modules+=("$m"); fi
+        echo
+    done
+    show_progress "$total" "$total" "Progress"
+    local duration=$(( $(date +%s) - start_time ))
+    echo
+    print_section_header "Run Summary" "📊"
+    echo -e "${GREEN}${SUCCESS_ICON} Completed: $completed/$total modules${RESET}   ${BLUE}⏱️  ${duration}s${RESET}"
+    [[ ${#failed_modules[@]} -gt 0 ]] && echo -e "${RED}${ERROR_ICON} Could not run: ${failed_modules[*]}${RESET}"
+    show_session_summary
+    write_json_summary
+    return 0
+}
+
+execute_all_modules() { select_modules scan; run_module_list "Adaptive Full Scan" "${SELECTED[@]}"; }
+
+write_json_summary() {
+    local out="${AF_REPORTS_DIR:-$SCRIPT_DIR/reports}/last-run.json" first=1 id st msg
+    {
+        printf '{"version":"%s","host":"%s","time":"%s","worst_exit":%s,"modules":[' "$AF_VERSION" "$(hostname -f 2>/dev/null || hostname)" "$(date -u +%FT%TZ)" "$WORST_EXIT"
+        for id in "${!SESSION_STATE[@]}"; do
+            st="${SESSION_STATE[$id]}"; msg="${SESSION_MSG[$id]:-}"
+            msg="${msg//\\/\\\\}"; msg="${msg//\"/\\\"}"
+            [[ $first -eq 1 ]] || printf ','; first=0
+            printf '{"id":"%s","status":"%s","message":"%s"}' "$id" "$st" "$msg"
+        done
+        printf ']}\n'
+    } > "$out" 2>/dev/null || true
+    LAST_JSON="$out"
+}
+# Show session summary
+show_session_summary() {
+    print_section_header "Session Summary" "📊"
+    
+    local pass_count=0
+    local warn_count=0
+    local fail_count=0
+    local skip_count=0
+    
+    echo -e "${BOLD}Module Results:${RESET}"
+    echo
+    
+    for result in "${SESSION_RESULTS[@]}"; do
+        local module_id=$(echo "$result" | cut -d':' -f1)
+        local module_name=$(echo "$result" | cut -d':' -f2)
+        local status=$(echo "$result" | cut -d':' -f3)
+        
+        case "$status" in
+            "SUCCESS") 
+                echo -e "${GREEN}${SUCCESS_ICON} $module_name${RESET}"
+                pass_count=$((pass_count + 1))
+                ;;
+            "WARNING")
+                echo -e "${YELLOW}${WARNING_ICON} $module_name${RESET}"
+                warn_count=$((warn_count + 1))
+                ;;
+            "SKIPPED") echo -e "${DIM}➖ $module_name (not applicable)${RESET}"; skip_count=$((skip_count + 1)) ;;
+            "CRITICAL"|"FAIL"|"ERROR")
+                echo -e "${RED}${ERROR_ICON} $module_name${RESET}"
+                fail_count=$((fail_count + 1))
+                ;;
+        esac
+    done
+    
+    echo
+    echo -e "${BOLD}Overall Status:${RESET}"
+    echo -e "${GREEN}✓ Passed: $pass_count${RESET}"
+    echo -e "${YELLOW}⚠ Warnings: $warn_count${RESET}"
+    echo -e "${RED}✗ Critical/Failed: $fail_count${RESET}"
+    [[ $skip_count -gt 0 ]] && echo -e "${DIM}➖ Skipped (n/a): $skip_count${RESET}"
+    echo
+}
+
+# Check module availability
+check_module_availability() {
+    af_detect
+    select_modules scan
+    echo -e "${SUCCESS_ICON} ${GREEN}$TOTAL_MODULES modules loaded; ${#SELECTED[@]} apply to this server (${#NOT_APPLICABLE[@]} not applicable)${RESET}"
+    echo
+    return 0
+}
+
+# ============================================================================
+# Interactive Menu System
+# ============================================================================
+
+# Show main menu: modules grouped by category, [n/a] marks modules that do not apply here
+show_main_menu() {
+    echo -e "${BOLD}${WHITE}🎯 Choose Your Analysis:${RESET}"
+    local counter=1 cat m shown
+    local cats; cats=$(for m in "${AVAILABLE_MODULES[@]}"; do echo "${MOD_CAT[$m]}"; done | awk '!x[$0]++')
+    for cat in $cats; do
+        echo -e "\n${BOLD}${MAGENTA}${cat^^}${RESET}"
+        for m in "${AVAILABLE_MODULES[@]}"; do
+            [[ "${MOD_CAT[$m]}" == "$cat" ]] || continue
+            local idx=0 i; for i in "${!AVAILABLE_MODULES[@]}"; do [[ "${AVAILABLE_MODULES[$i]}" == "$m" ]] && idx=$((i + 1)); done
+            IFS='|' read -r emoji name description <<< "${MODULES[$m]}"
+            local tag=""; module_applies "$m" || tag="${DIM} [n/a]${RESET}"
+            printf "${WHITE}%3d) %s %-26s${RESET}${DIM} %s${RESET}%b\n" "$idx" "$emoji" "$name" "${description:0:58}" "$tag"
+        done
+    done
+    local n=$TOTAL_MODULES
+    echo
+    echo -e "${BOLD}${MAGENTA}Special Options:${RESET}"
+    echo -e "${WHITE}$((n+1))) 🚀 ${BOLD}Adaptive Full Scan${RESET}       - every module that applies to this server"
+    echo -e "${WHITE}$((n+2))) 🛡️  ${BOLD}Security Check${RESET}           - all security-tagged modules"
+    echo -e "${WHITE}$((n+3))) ⚡ ${BOLD}Quick Check${RESET}              - essentials only"
+    echo -e "${WHITE}$((n+4))) 🧭 ${BOLD}Show Detected Services${RESET}   - what this server runs"
+    echo -e "${WHITE}$((n+5))) 📊 ${BOLD}Session Results${RESET}"
+    echo -e "${WHITE}$((n+6))) ❓ ${BOLD}Help${RESET}"
+    echo -e "${WHITE}  0) 👋 ${BOLD}Exit${RESET}"
+    echo
+}
+
+# Show help and information
+show_help_menu() {
+    print_section_header "Help & Module Information" "❓"
+    local m
+    for m in "${AVAILABLE_MODULES[@]}"; do
+        IFS='|' read -r emoji name description <<< "${MODULES[$m]}"
+        echo -e "${BOLD}${emoji} $name${RESET} ${DIM}[$m | ${MOD_CAT[$m]} | tags: ${MOD_TAGS[$m]:-none} | applies: ${MOD_APPLIES[$m]:-always}]${RESET}"
+        echo -e "${DIM}   $description${RESET}"
+    done
+    echo
+    echo -e "${CYAN}Run  $0 --help  for non-interactive options (--security, --scan, --detect ...).${RESET}"
+}
+
+show_detected() {
+    print_section_header "Detected Server Profile" "🧭"
+    af_facts_list
+    echo
+    echo -e "${BOLD}Module applicability:${RESET}"
+    local m
+    for m in "${AVAILABLE_MODULES[@]}"; do
+        if module_applies "$m"; then echo -e "  ${GREEN}● run ${RESET} $m ${DIM}(${MOD_APPLIES[$m]:-always})${RESET}"
+        else echo -e "  ${DIM}○ skip $m (needs: ${MOD_APPLIES[$m]})${RESET}"; fi
+    done
+}
+
+# Quick check: modules tagged "quick" that apply to this server
+run_quick_check() { select_modules quick; run_module_list "Quick Check" "${SELECTED[@]}"; }
+
+# Resolve a module reference (number "5", "05", full id, or unique substring) to an id
+resolve_module() {
+    local ref="$1" m num="" hits=()
+    [[ "$ref" =~ ^[0-9]{1,2}$ ]] && num=$(printf '%02d' "$((10#$ref))")
+    for m in "${AVAILABLE_MODULES[@]}"; do
+        if [[ "$m" == "$ref" || ( -n "$num" && "${m%%-*}" == "$num" ) ]]; then echo "$m"; return 0; fi
+        [[ -z "$num" && "$m" == *"$ref"* ]] && hits+=("$m")
+    done
+    [[ ${#hits[@]} -eq 1 ]] && { echo "${hits[0]}"; return 0; }
+    return 1
+}
+
+print_usage() {
+    cat <<USAGE
+AF Server Tools v${AF_VERSION}  (modular, auto-detecting)
+
+Common commands:
+  sudo $0 --security        Security check: every security-tagged module that applies to this server
+  sudo $0 --scan            Adaptive full scan: all applicable modules (auto-skips what isn't installed)
+  sudo $0 --quick           Fast essentials
+  sudo $0                   Interactive menu
+
+Selecting:
+  --module, -m <id|num|name>   Run specific module(s); repeatable (e.g. -m 18 -m web-server)
+  --category <name>            system | security | mail | web | database | container | network | performance | resilience
+  --tag <name>                 e.g. security, mail, tls, logs, patching, forensics, quick
+  --all                        Run every module even if not applicable (forces)
+  --detect                     Show detected services and which modules apply
+  --list                       List modules with category, tags and applicability
+
+Output:
+  --json                       Print machine-readable summary (also saved to reports/last-run.json)
+  --no-color  --verbose  --version  --help
+
+Exit status: 0 all PASS/INFO, 1 warnings, 2 critical findings, 3 usage error,
+             4 module error, 5 another run in progress.
+Extend: drop a script with "# AF-*" header lines into plugins/ (see docs/DEVELOPING.md).
+Env: AF_DOMAIN AF_SMTP_HOST AF_WEB_HOST AF_EXPECTED_PORTS AF_MODULE_TIMEOUT AF_REPORTS_DIR ... (docs/CONFIGURATION.md)
+USAGE
+}
+
+# Handle command line arguments (if any)
+handle_arguments() {
+    [[ $# -eq 0 ]] && return 0
+    local selected=() mode="" marg="" ref id want_json=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --help|-h) print_usage; exit 0 ;;
+            --version|-V) echo "af-tools $AF_VERSION"; exit 0 ;;
+            --no-color) RED='' GREEN='' YELLOW='' BLUE='' MAGENTA='' CYAN='' WHITE='' BOLD='' DIM='' RESET=''; export AF_NO_COLOR=1 ;;
+            --verbose|-v) export AF_VERBOSE=1 ;;
+            --json) want_json=1 ;;
+            --list)
+                for id in "${AVAILABLE_MODULES[@]}"; do
+                    IFS='|' read -r _ name desc <<< "${MODULES[$id]}"
+                    printf '%-28s %-12s %-26s %s\n' "$id" "${MOD_CAT[$id]}" "applies: ${MOD_APPLIES[$id]:-always}" "$name"
+                done
+                exit 0 ;;
+            --detect) show_detected; exit 0 ;;
+            --module|-m)
+                [[ $# -ge 2 ]] || { echo "--module needs an argument" >&2; exit 3; }
+                ref="$2"; shift
+                id=$(resolve_module "$ref") || { echo "Unknown or ambiguous module: $ref (see --list)" >&2; exit 3; }
+                selected+=("$id"); mode="modules" ;;
+            --category) [[ $# -ge 2 ]] || { echo "--category needs a name" >&2; exit 3; }; mode="category"; marg="$2"; shift ;;
+            --tag)      [[ $# -ge 2 ]] || { echo "--tag needs a name" >&2; exit 3; };      mode="tag"; marg="$2"; shift ;;
+            --security) mode="security" ;;
+            --scan|--auto) mode="scan" ;;
+            --all) mode="all" ;;
+            --quick) mode="quick" ;;
+            *) echo -e "${RED}${ERROR_ICON} Unknown option: $1${RESET}" >&2
+               echo "Use '$0 --help' for usage information" >&2; exit 3 ;;
+        esac
+        shift
+    done
+    [[ -z "$mode" ]] && return 0
+    initialize_system
+    acquire_lock
+    [[ $want_json -eq 0 ]] && { print_banner; check_module_availability; } || af_detect
+    if [[ $want_json -eq 1 ]]; then exec 3>&1 1>/dev/null; fi
+    case "$mode" in
+        modules) NOT_APPLICABLE=(); run_module_list "Selected Modules" "${selected[@]}" ;;
+        *)
+            select_modules "$mode" "$marg"
+            if [[ ${#SELECTED[@]} -eq 0 ]]; then echo "No applicable modules for '$mode ${marg}'" >&2; exit 3; fi
+            run_module_list "${mode^} run${marg:+: $marg}" "${SELECTED[@]}" ;;
+    esac
+    if [[ $want_json -eq 1 ]]; then exec 1>&3 3>&-; cat "${LAST_JSON:-/dev/null}"; fi
+    exit "$WORST_EXIT"
+}
+
+# Prevent concurrent runs from clobbering each other's reports
+acquire_lock() {
+    command -v flock >/dev/null 2>&1 || return 0
+    local lockfile="${TMPDIR:-/tmp}/af-studio.lock"
+    exec 9>"$lockfile" 2>/dev/null || return 0
+    flock -n 9 || { echo -e "${YELLOW}${WARNING_ICON} Another AF Studio run is in progress${RESET}" >&2; exit 5; }
+}
+
+# Main interactive loop (menu numbers are generated from the registry)
+run_interactive_mode() {
+    local n pause
+    pause() { echo; echo -e "${DIM}Press Enter to continue...${RESET}"; read -r || exit 0; }
+    while true; do
+        n=$TOTAL_MODULES
+        show_main_menu
+        echo -e "${BOLD}${WHITE}Enter your choice (0-$((n+6))): ${RESET}"
+        read -r choice || exit 0
+        case "$choice" in
+            0|exit|quit|q)
+                echo
+                if [[ ${#SESSION_RESULTS[@]} -gt 0 ]]; then print_section_header "Final Session Summary" "📊"; show_session_summary; fi
+                echo -e "${BOLD}${GREEN}Thank you for using AF Mail & Security Analyzer! 👋${RESET}"
+                exit 0 ;;
+            ''|*[!0-9]*)
+                echo -e "${RED}${ERROR_ICON} Invalid choice${RESET}"; sleep 1 ;;
+            *)
+                choice=$((10#$choice))
+                if   (( choice >= 1 && choice <= n )); then echo; execute_module "${AVAILABLE_MODULES[$((choice-1))]}" || true; pause
+                elif (( choice == n+1 )); then echo; execute_all_modules; pause
+                elif (( choice == n+2 )); then echo; select_modules security; run_module_list "Security Check" "${SELECTED[@]}"; pause
+                elif (( choice == n+3 )); then echo; run_quick_check; pause
+                elif (( choice == n+4 )); then echo; show_detected; pause
+                elif (( choice == n+5 )); then
+                    echo
+                    if [[ ${#SESSION_RESULTS[@]} -gt 0 ]]; then show_session_summary; else echo -e "${YELLOW}${WARNING_ICON} Nothing run yet in this session${RESET}"; fi
+                    pause
+                elif (( choice == n+6 )); then echo; show_help_menu; pause
+                else echo -e "${RED}${ERROR_ICON} Invalid choice${RESET}"; sleep 1; fi ;;
+        esac
+    done
+}
+
+# ============================================================================
+# Main Program Entry Point
+# ============================================================================
+
+# Initialize the system
+initialize_system() {
+    # Ensure commands directory exists
+    if [[ ! -d "$COMMANDS_DIR" ]]; then
+        echo -e "${RED}${ERROR_ICON} Commands directory not found: $COMMANDS_DIR${RESET}"
+        echo -e "${YELLOW}Please ensure all module files are in the commands/ directory${RESET}"
+        exit 1
+    fi
+    
+    if [[ $EUID -ne 0 ]]; then
+        echo -e "${YELLOW}${WARNING_ICON} Not running as root: shadow, firewall, fail2ban and log checks will be limited (use sudo)${RESET}" >&2
+    fi
+}
+
+# Main program function
+main() {
+    load_registry
+    export AF_FACTS_FILE="${TMPDIR:-/tmp}/af-facts.$$"
+    trap 'rm -f "$AF_FACTS_FILE"' EXIT
+    # shellcheck source=lib/detect.sh
+    source "$SCRIPT_DIR/lib/detect.sh"
+    # Handle command line arguments (non-interactive modes exit from here)
+    handle_arguments "$@"
+    
+    # Initialize system
+    initialize_system
+    acquire_lock
+    
+    # Show banner and check modules
+    print_banner
+    check_module_availability
+    
+    # Start interactive mode
+    run_interactive_mode
+}
+
+# Execute main program
+main "$@"
